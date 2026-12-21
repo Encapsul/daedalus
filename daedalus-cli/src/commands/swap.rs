@@ -101,6 +101,13 @@ pub fn run(args: SwapArgs) -> anyhow::Result<()> {
     } else {
         std::fs::write(&output, new_binary)
             .with_context(|| format!("failed to write {}", output.display()))?;
+        // A swapped artifact is still a launcher: keep it runnable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("failed to chmod {}", output.display()))?;
+        }
     }
 
     if args.json {
@@ -117,23 +124,6 @@ pub fn run(args: SwapArgs) -> anyhow::Result<()> {
         eprintln!("[daedalus] swap complete: {}", output_display);
     }
     Ok(())
-}
-
-/// has_executable_extension - check whether a filename has an executable extension.
-/// @path: file or directory path
-///
-/// Description:
-/// True for .py, .sh, .rb, .pl, .php, .js, and .exe extensions (case-insensitive).
-///
-/// Return: true or false
-fn has_executable_extension(path: &str) -> bool {
-    path.eq_ignore_ascii_case(".py")
-        || path.eq_ignore_ascii_case(".sh")
-        || path.eq_ignore_ascii_case(".rb")
-        || path.eq_ignore_ascii_case(".pl")
-        || path.eq_ignore_ascii_case(".php")
-        || path.eq_ignore_ascii_case(".js")
-        || path.eq_ignore_ascii_case(".exe")
 }
 
 /// swap_layer_bytes - replace a file in a .daedalus tar payload and reassemble.
@@ -179,13 +169,16 @@ fn swap_layer_bytes(
     let mut tar_reader = Cursor::new(payload_decompressed);
     let mut archive = Archive::new(&mut tar_reader);
 
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    // Keep each original header so the rebuild preserves entry types and
+    // modes (the embedded interpreter must stay executable).
+    let mut entries: Vec<(String, tar::Header, Vec<u8>)> = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_string_lossy().to_string();
+        let header = entry.header().clone();
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
-        entries.push((path, buf));
+        entries.push((path, header, buf));
     }
 
     let file_name = new_file_path
@@ -196,7 +189,7 @@ fn swap_layer_bytes(
         vec![format!("app/{}", file_name), format!("app/./{}", file_name)];
 
     let mut found = false;
-    for (path, data) in &mut entries {
+    for (path, _, data) in &mut entries {
         if target_rel_paths.contains(path) {
             *data = new_file_data.to_vec();
             found = true;
@@ -205,7 +198,7 @@ fn swap_layer_bytes(
     }
 
     if !found {
-        let all_paths: Vec<_> = entries.iter().map(|(p, _)| p.clone()).collect();
+        let all_paths: Vec<_> = entries.iter().map(|(p, _, _)| p.clone()).collect();
         anyhow::bail!(
             "file '{}' not found in payload. Payload contains: {}",
             file_name,
@@ -218,8 +211,7 @@ fn swap_layer_bytes(
         let mut builder = tar::Builder::new(&mut tar_buf);
         let mut sorted_entries = entries.clone();
         sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (path, data) in sorted_entries {
-            let mut header = tar::Header::new_gnu();
+        for (path, mut header, data) in sorted_entries {
             header.set_mtime(0);
             header.set_uid(0);
             header.set_gid(0);
@@ -229,13 +221,6 @@ fn swap_layer_bytes(
             header
                 .set_groupname("")
                 .with_context(|| format!("set groupname for {}", path))?;
-            header.set_entry_type(tar::EntryType::Regular);
-            let mode = if has_executable_extension(&path) {
-                0o755
-            } else {
-                0o644
-            };
-            header.set_mode(mode);
             header.set_size(data.len() as u64);
             builder
                 .append_data(&mut header, &path, data.as_slice())
@@ -249,31 +234,38 @@ fn swap_layer_bytes(
     let new_payload_compressed =
         compress(&tar_buf).with_context(|| "failed to recompress payload".to_string())?;
 
-    let new_binary = assemble_daedalus_bytes(stub_bytes, &new_payload_compressed, metadata_bytes)?;
+    let new_binary = assemble_daedalus_bytes(
+        stub_bytes,
+        &new_payload_compressed,
+        metadata_bytes,
+        footer.arch,
+    )?;
 
     Ok(new_binary)
 }
 
-/// Assemble a .daedalus binary from components.
-fn assemble_daedalus_bytes(stub: &[u8], payload: &[u8], meta: &[u8]) -> anyhow::Result<Vec<u8>> {
+/// Assemble an unsigned v2 .daedalus binary from components.
+///
+/// The swap drops any signature and only handles zstd-tar payloads, so the
+/// output is always the plain v2 format; the arch is kept from the input.
+fn assemble_daedalus_bytes(
+    stub: &[u8],
+    payload: &[u8],
+    meta: &[u8],
+    arch: u8,
+) -> anyhow::Result<Vec<u8>> {
     use daedalus_core::format::Footer;
     use sha2::{Digest, Sha256};
 
-    let format_version = if meta.len() >= 10 {
-        match std::str::from_utf8(&meta[meta.len().saturating_sub(10)..]) {
-            Ok(s) if s.contains("\"squashfs\":true") => 5u8,
-            Ok(s) if s.contains("\"crypto\"") => 4u8,
-            _ => 2u8,
-        }
-    } else {
-        2u8
-    };
-
-    let payload_sha256: [u8; 32] = Sha256::digest(payload).into();
+    // Same integrity hash as the builder and the stub: SHA-256(payload || meta).
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    hasher.update(meta);
+    let payload_sha256: [u8; 32] = hasher.finalize().into();
     let meta_offset = stub.len() as u64 + payload.len() as u64;
     let footer = Footer {
-        format_version,
-        arch: 0x01,
+        format_version: 2,
+        arch,
         flags: 0,
         payload_offset: stub.len() as u64,
         payload_csize: payload.len() as u64,
@@ -284,11 +276,7 @@ fn assemble_daedalus_bytes(stub: &[u8], payload: &[u8], meta: &[u8]) -> anyhow::
         sig_offset: 0,
     };
 
-    let footer_bytes = if format_version >= 3 {
-        footer.pack_full().to_vec()
-    } else {
-        footer.pack().to_vec()
-    };
+    let footer_bytes = footer.pack().to_vec();
 
     let mut out = Vec::with_capacity(stub.len() + payload.len() + meta.len() + footer_bytes.len());
     out.extend_from_slice(stub);
@@ -347,7 +335,7 @@ mod tests {
             br#"{"name":"test","runtime":"python","entrypoint":["python3","app.py"],"layers":[]}"#;
         let stub = b"STUB";
 
-        let binary = assemble_daedalus_bytes(stub, &payload, metadata).unwrap();
+        let binary = assemble_daedalus_bytes(stub, &payload, metadata, 0x01).unwrap();
         let binary_path = tmp.path().join("test.daedalus");
         std::fs::write(&binary_path, &binary).unwrap();
 
@@ -389,7 +377,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let binary_path = tmp.path().join("sisr.daedalus");
         let metadata = br#"{"name":"test","runtime":"python","layers":[]}"#;
-        let binary = assemble_daedalus_bytes(b"STUB", b"PAYLOAD", metadata).unwrap();
+        let binary = assemble_daedalus_bytes(b"STUB", b"PAYLOAD", metadata, 0x01).unwrap();
         std::fs::write(&binary_path, &binary).unwrap();
 
         let args = SwapArgs {
@@ -403,5 +391,69 @@ mod tests {
         };
         let result = run(args);
         assert!(result.is_err(), "swap should reject SISR binary");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    /// swap_output_passes_integrity_and_keeps_arch_and_modes - swapped binary
+    /// is launchable.
+    ///
+    /// Description: the stub checks SHA-256(payload || meta), runs the embedded
+    /// interpreter from the rebuilt rootfs, and needs the output to be
+    /// executable, so all three must survive a swap.
+    ///
+    /// Return: nothing
+    fn swap_output_passes_integrity_and_keeps_arch_and_modes() {
+        use daedalus_core::compress::{compress, decompress};
+        use daedalus_core::format::{Footer, ARCH_AARCH64};
+        use daedalus_core::tar::create_deterministic_tar;
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("app.py"), b"print('v1')").unwrap();
+        std::fs::write(root.join("server"), b"\x7fELF").unwrap();
+        std::fs::set_permissions(root.join("server"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let payload = compress(&create_deterministic_tar(tmp.path()).unwrap()).unwrap();
+        let meta = br#"{"name":"test","entrypoint":["/app/server"],"layers":[]}"#;
+        let binary = assemble_daedalus_bytes(b"STUB", &payload, meta, ARCH_AARCH64).unwrap();
+
+        let new_file = tmp.path().join("app.py");
+        std::fs::write(&new_file, b"print('v2')").unwrap();
+        let swapped = swap_layer_bytes(&binary, b"print('v2')", "app", &new_file).unwrap();
+
+        let footer = Footer::read_from(&mut std::io::Cursor::new(&swapped)).unwrap();
+        let start = footer.payload_offset as usize;
+        let new_payload = &swapped[start..start + footer.payload_csize as usize];
+        let new_meta = &swapped[footer.meta_offset as usize..][..footer.meta_size as usize];
+        let mut hasher = Sha256::new();
+        hasher.update(new_payload);
+        hasher.update(new_meta);
+        let expected: [u8; 32] = hasher.finalize().into();
+        assert_eq!(
+            footer.payload_sha256, expected,
+            "stub integrity hash must match"
+        );
+        assert_eq!(footer.arch, ARCH_AARCH64, "arch must be kept");
+
+        let tar_bytes = decompress(new_payload).unwrap();
+        let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().to_string();
+            let mode = entry.header().mode().unwrap();
+            if path.ends_with("server") {
+                assert_eq!(mode & 0o111, 0o111, "executable bit must be kept");
+            }
+            if path.ends_with("app.py") {
+                let mut body = String::new();
+                entry.read_to_string(&mut body).unwrap();
+                assert_eq!(body, "print('v2')");
+            }
+        }
     }
 }
