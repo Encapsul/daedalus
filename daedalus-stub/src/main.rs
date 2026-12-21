@@ -877,8 +877,8 @@ fn run() -> io::Result<()> {
     }
 }
 
-/// Read the embedded payload, decrypt it if required, and run every
-/// cryptographic check before either extraction or a warm-cache exec.
+/// Read the embedded payload, run every cryptographic check, then decrypt it
+/// if required, before either extraction or a warm-cache exec.
 fn load_and_verify_payload(
     exe: &mut File,
     footer: &Footer,
@@ -888,9 +888,10 @@ fn load_and_verify_payload(
     verbose: bool,
 ) -> io::Result<Vec<u8>> {
     let raw = read_at(exe, footer.payload_offset, footer.payload_csize as usize)?;
-    let payload = maybe_decrypt_payload(raw, meta, decrypt_key, verbose)?;
-    verify_artifact(exe, footer, &payload, meta_bytes, meta, verbose)?;
-    Ok(payload)
+    // The build hashes and signs the stored bytes, which are the ciphertext
+    // for an encrypted artifact, so the checks must run before decryption.
+    verify_artifact(exe, footer, &raw, meta_bytes, meta, verbose)?;
+    maybe_decrypt_payload(raw, meta, decrypt_key, verbose)
 }
 
 /// Decrypt the on-disk payload when the artifact declares encryption.
@@ -2218,6 +2219,46 @@ mod tests {
     fn write_v2_bytes(dir: &Path, name: &str, payload: &[u8], meta: &[u8], tail: &[u8]) {
         let data = build_v2_bytes(payload, meta, tail);
         std::fs::write(dir.join(name), &data).unwrap();
+    }
+
+    #[test]
+    /// `encrypted_payload_verifies_then_decrypts` - encrypted artifacts load.
+    ///
+    /// Description: the build hashes the stored ciphertext, so the launcher
+    /// must check integrity before decrypting and still return the plaintext.
+    ///
+    /// Return: nothing
+    fn encrypted_payload_verifies_then_decrypts() {
+        use daedalus_core::assembly::{assemble_daedalus, AssemblyInput};
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("enc.de");
+        let key = [7u8; 32];
+        let plaintext = b"PAYLOAD_DATA";
+        let (ciphertext, enc_meta) =
+            daedalus_core::encrypt::encrypt_payload(plaintext, &key).unwrap();
+        assemble_daedalus(
+            &out,
+            &AssemblyInput {
+                encryption: Some(enc_meta),
+                stub_bytes: b"STUB",
+                payload: &ciphertext,
+                meta_bytes: br#"{"name":"test"}"#,
+                squashfs: false,
+                target_arch: None,
+                sisr: None,
+            },
+        )
+        .unwrap();
+
+        let mut exe = File::open(&out).unwrap();
+        let footer = Footer::read_from(&mut exe).unwrap();
+        let meta_bytes = read_at(&mut exe, footer.meta_offset, footer.meta_size as usize).unwrap();
+        let meta: Metadata = serde_json::from_slice(&meta_bytes).unwrap();
+        let hex_key = hex::encode(key);
+        let payload =
+            load_and_verify_payload(&mut exe, &footer, &meta_bytes, &meta, Some(&hex_key), false)
+                .unwrap();
+        assert_eq!(payload, plaintext);
     }
 
     #[test]
