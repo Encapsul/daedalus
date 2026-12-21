@@ -389,6 +389,7 @@ pub fn assemble_daedalus(out_path: &Path, input: &AssemblyInput<'_>) -> std::io:
             payload_offset,
             payload_sha256: body_hash,
             meta_offset,
+            meta_size: meta_bytes.len() as u64,
             has_sisr: ext.is_some(),
             encrypted: input.encryption.is_some(),
         },
@@ -468,6 +469,9 @@ struct FooterConfig {
     payload_offset: u64,
     payload_sha256: [u8; 32],
     meta_offset: u64,
+    // Length of the metadata actually written: encryption appends an
+    // `encryption` object, so it can differ from `input.meta_bytes.len()`.
+    meta_size: u64,
     has_sisr: bool,
     encrypted: bool,
 }
@@ -498,7 +502,7 @@ fn build_footer(cfg: FooterConfig, input: &AssemblyInput<'_>) -> Footer {
         payload_usize: 0,
         payload_sha256: cfg.payload_sha256,
         meta_offset: cfg.meta_offset,
-        meta_size: input.meta_bytes.len() as u64,
+        meta_size: cfg.meta_size,
         sig_offset: 0,
     }
 }
@@ -659,6 +663,44 @@ mod tests {
         assert_eq!(&data[..s], stub);
         assert_eq!(&data[s..s + p], payload);
         assert_eq!(&data[s + p..s + p + meta.len()], meta);
+    }
+
+    #[test]
+    /// `assemble_encrypted_footer_covers_written_metadata` - footer meta size
+    /// matches the encrypted metadata block.
+    ///
+    /// Description: encryption appends an `encryption` object to the metadata,
+    /// so the footer must record the written length, not the input length.
+    ///
+    /// Return: nothing
+    fn assemble_encrypted_footer_covers_written_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("enc.daedalus");
+        let meta = br#"{"name":"test"}"#;
+        let (ciphertext, enc_meta) =
+            crate::encrypt::encrypt_payload(b"PAYLOAD_DATA", &[7u8; 32]).unwrap();
+        assemble_daedalus(
+            &out,
+            &AssemblyInput {
+                encryption: Some(enc_meta),
+                stub_bytes: b"STUB",
+                payload: &ciphertext,
+                meta_bytes: meta,
+                squashfs: false,
+                target_arch: None,
+                sisr: None,
+            },
+        )
+        .unwrap();
+
+        let data = fs::read(&out).unwrap();
+        let footer = Footer::read_from(&mut std::io::Cursor::new(&data)).unwrap();
+        assert!(footer.is_encrypted());
+        let start = footer.meta_offset as usize;
+        let end = start + footer.meta_size as usize;
+        let parsed: serde_json::Value = serde_json::from_slice(&data[start..end]).unwrap();
+        assert_eq!(parsed["name"], "test");
+        assert!(parsed["encryption"]["nonce"].is_string());
     }
 
     #[test]
